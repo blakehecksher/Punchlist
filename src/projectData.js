@@ -13,6 +13,7 @@ import { DEFAULT_LAYOUT, normalizeLayout } from "./layout.js";
 import { normalizeDocumentEndEntries } from "./endOfPunchList.js";
 import { getNextIssueSeq, normalizeItemIssueSeqs } from "./issueIds.js";
 import { makeItem, uid } from "./items.js";
+import { EXAMPLE_CABINET_PHOTO } from "./examplePhoto.js";
 
 export const getCurrentDateLabel = (date = new Date()) =>
   new Intl.DateTimeFormat("en-US", {
@@ -75,7 +76,8 @@ export function normalizeStoredData(stored, photos = {}) {
       // A stored new/revised/complete flag would be a second source of truth
       // competing with the inline formatting. Drop any left by older releases.
       const { isNew: _legacyIsNew, ...normalizedItem } = item;
-      const entry = photos[item.id];
+      const entry = photos[item.id] ?? (stored?.isExample && item.id === "example-kitchen-1"
+        ? { dataUrl: EXAMPLE_CABINET_PHOTO, position: null } : null);
       if (!entry) return { ...normalizedItem, photo: null, photoPosition: null };
       if (typeof entry === "string")
         return { ...normalizedItem, photo: entry, photoPosition: null };

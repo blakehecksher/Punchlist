@@ -114,3 +114,16 @@ test("places the End of Punch List field in the next available document row", ()
     "documentEnd",
   ]);
 });
+
+test("empty room headings consume budget instead of accumulating on one page", () => {
+  const data = makeData({ itemCount: 0 });
+  data.rooms = Array.from({ length: 18 }, (_, index) => ({ id: `empty-${index}`, name: `Room ${100 + index}`, items: [] }));
+  const pages = paginateDetail(data, { density: "2x2" }, { includeSiteConditions: false, includeDocumentEnd: true });
+  assert.ok(pages.length > 1);
+  assert.equal(pages.flat().filter((segment) => segment.type === "sectionEmpty" && segment.section.kind === "room").length, 18);
+  for (const page of pages) {
+    const emptyRooms = page.filter((segment) => segment.type === "sectionEmpty" && segment.section.kind === "room").length;
+    const rows = rowGroups(page).length + (page.some((segment) => segment.type === "documentEnd") ? 1 : 0);
+    assert.ok(emptyRooms * 0.25 + rows <= 2);
+  }
+});

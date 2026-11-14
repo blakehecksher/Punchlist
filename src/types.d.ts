@@ -86,6 +86,8 @@ export interface ProjectIndexEntry {
   name: string;
   projectNum: string;
   lastSaved: string;
+  updatedAt?: string;
+  lastDownloadAt?: string;
   isExample?: boolean;
   /** ISO timestamp of the last backup file written for this project. */
   lastBackupAt?: string;
@@ -93,7 +95,7 @@ export interface ProjectIndexEntry {
 
 /** A photo as held in IndexedDB, keyed by "[projectId]:[itemId]". */
 export interface StoredPhoto {
-  dataUrl: string;
+  dataUrl: string | null;
   position?: PhotoPosition | null;
 }
 

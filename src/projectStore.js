@@ -105,6 +105,7 @@ export function saveProjectData(id, data) {
       : data.project || "Untitled punch list";
     entry.projectNum = data.projectNum || "";
     entry.lastSaved = data.date || "";
+    entry.updatedAt = new Date().toISOString();
     entry.isExample = Boolean(data.isExample);
     saveIndex(index);
   }
@@ -126,6 +127,18 @@ export function recordBackup(id, when = new Date()) {
   const entry = index.find((e) => e.id === id);
   if (!entry) return;
   entry.lastBackupAt = when.toISOString();
+  saveIndex(index);
+}
+
+/** Record a requested download separately from a confirmed folder write.
+ * @param {string} id
+ * @param {Date} [when]
+ */
+export function recordBackupDownload(id, when = new Date()) {
+  const index = loadIndex();
+  const entry = index.find((record) => record.id === id);
+  if (!entry) return;
+  entry.lastDownloadAt = when.toISOString();
   saveIndex(index);
 }
 
@@ -180,11 +193,14 @@ export function setActiveId(id) {
 
 /**
  * @param {import("./types.js").ProjectData} data
+ * @param {string} [id] Optional ID for a photo restore staged before indexing.
  * @returns {string} the new project's id
  */
-export function createProject(data) {
-  const id = uid();
+export function createProject(data, id = uid()) {
   const index = loadIndex();
+  // Write the document first. A quota error must not leave an index entry
+  // pointing at a record that was never saved.
+  saveProjectData(id, data);
   index.push({
     id,
     name: data.isExample
@@ -192,10 +208,10 @@ export function createProject(data) {
       : data.project || "Untitled punch list",
     projectNum: data.projectNum || "",
     lastSaved: data.date || "",
+    updatedAt: new Date().toISOString(),
     isExample: Boolean(data.isExample),
   });
   saveIndex(index);
-  saveProjectData(id, data);
   return id;
 }
 

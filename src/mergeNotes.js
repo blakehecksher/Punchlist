@@ -41,6 +41,7 @@ export function buildIssueCodeIndex(items, kind, title) {
 /**
  * @param {import("./types.js").ProjectData} state
  * @param {import("./types.js").ParsedImport} payload
+ * @param {{ removeMissing?: boolean }} [options]
  * @returns {{
  *   data: import("./types.js").ProjectData,
  *   counts: {
@@ -49,7 +50,7 @@ export function buildIssueCodeIndex(items, kind, title) {
  *   },
  * }}
  */
-export function mergeImportedNotes(state, payload) {
+export function mergeImportedNotes(state, payload, { removeMissing = true } = {}) {
   const rooms = state.rooms.map((room) => ({
     ...room,
     items: [...room.items],
@@ -96,7 +97,7 @@ export function mergeImportedNotes(state, payload) {
 
   // Remove general notes absent from the import
   let finalGeneralNotes = nextGeneralNotes;
-  if (payload.generalNotes.length > 0) {
+  if (removeMissing && payload.generalNotes.length > 0) {
     finalGeneralNotes = nextGeneralNotes.filter((_, i) =>
       touchedGeneralIndices.has(i),
     );
@@ -145,9 +146,9 @@ export function mergeImportedNotes(state, payload) {
       });
 
       // Remove room items absent from the import
-      const filteredItems = nextItems.filter((_, i) =>
+      const filteredItems = removeMissing ? nextItems.filter((_, i) =>
         touchedRoomIndices.has(i),
-      );
+      ) : nextItems;
       removedCount += nextItems.length - filteredItems.length;
 
       rooms[existingIndex] = {

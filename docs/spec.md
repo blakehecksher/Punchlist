@@ -1,67 +1,95 @@
 # Spec
 
-## What it is
-A general punch list tool for documenting outstanding items by room, attaching photos, and printing or exporting a clean PDF for distribution.
+## Product promise
+Punch List turns a room-based outline into numbered items with photos and a
+clean landscape PDF. It is a document tool for the author, not a contractor
+workflow suite. Accounts, assignments, notifications, and project-management
+queues remain out of scope.
 
-## Why it exists
-The original version was built as a Claude artifact (iframe). That context blocked `window.print()` and used a proprietary `window.storage` API. This project moves it into a proper Vite + React app so print/PDF works natively and data persists via standard browser storage.
+## Working document and output
+- Each project is one continuously editable punch list. Preview / Print PDF
+  produces a document version; the PDF is the distributed record.
+- End of Punch List contains optional, individually editable date lines.
+  Add issue date supplies a starting value from the document date.
+- No locks, correction workflows, or immutable issuance snapshots are created.
+  Legacy issuance dates still migrate into the ending lines on load. Dormant
+  old snapshot storage is retained until explicit project deletion.
+- The PDF remains 11 × 8.5 inches landscape. Detail pages retain the fixed
+  four-card, two-row layout, repeated room headers, and optional summary first.
+  Screen-only Fit width changes zoom, never print dimensions.
+- Long text is constrained to its page and flagged visibly when it does not
+  fit. The app's print action is disabled until the overflow is resolved;
+  browser-level printing also carries the visible warning. Site conditions
+  wrap. Summary row estimates are no longer capped at three lines.
 
-## Core requirements
-- **Print/PDF**: Each page is exactly 11in × 8.5in landscape. What you see on screen = what prints. No items cut across pages.
-- **Pagination**: Detail pages use one fixed 2 x 2 layout: four photo cards in two item rows. Multiple small rooms can pack onto one page. Room headers repeat with "(cont'd)" when a room spans pages.
-- **Row height**: The two item rows divide the available page content height evenly.
-- **Persistence**: Text/structure → localStorage. Photos (base64) → IndexedDB keyed by item ID. Persistent storage is requested so the origin is not evicted silently, a failed save raises a visible banner, and Print writes a `Project_punchlist YYMMDD.json` backup to the download folder.
-- **Recoverability**: Removing an item or room, clearing the list, and merging an import are all undoable for 15 seconds, photos included. Photos are never deleted on removal; orphans are collected only after a backup file containing them has been written.
-- **Editing**: All text editable inline. Site conditions, items, and rooms can be added/removed.
-- **Issue codes**: General uses `GEN-NN`; Exterior without a room number uses `EXT-NN`; other missing room numbers remain `000-NN`. Re-import accepts legacy `GN`, `000`, and `RM` aliases.
-- **Item state from formatting**: Underline means new, bold means revised, strikethrough means complete. Any such formatting anywhere within an item flags the whole item. State is read from the description's markup and never stored separately, so the printed document and the copied outline cannot disagree.
-- **Outline formatting**: Bold, underline, and strikethrough can span one or several item lines. Formatting on room/section headings must not change their structural classification.
+## Editing and navigation
+- New users see an isolated editable example, with a fictional cabinet photo,
+  before opening Import. Importing from it creates a separate real project.
+- Import-first authoring remains the primary workflow. Notes may be pasted or
+  loaded from Word, Markdown, or text. Rooms are top-level lines; indented
+  lines are items. Direct card and summary editing supports later changes.
+- Item numbers are persistent identities. Deleting one item does not renumber
+  others. General uses GEN, Exterior uses EXT, and unnumbered rooms use 000.
+  Older GN, RM, and 000 aliases remain accepted during re-import.
+- Existing projects receive an import review before changes are applied.
+  Explicit issue codes match first. Exact, unique uncoded descriptions may
+  identify an existing item; ambiguous descriptions are additions. Existing
+  items omitted from the outline are kept unless the user explicitly selects
+  removal in the imported rooms. Matched items retain IDs, numbers, and photos.
+- Underline means new, bold means revised, and strikethrough means complete.
+  Formatting remains the source of truth. The card/summary toolbar uses these
+  names; keyboard shortcuts and multiline paste preserve supported markup.
+- Add item focuses the new description. Closed panels are inert. Editors and
+  file controls have names and keyboard access; Escape closes auxiliary panes.
+- Go to room and text/issue-code search navigate the paginated document.
+  Room sorting remains an explicit action; renaming does not reorder rooms.
+- Photos support add/drop, replace, rotation, zoom, crop reset, and keyboard
+  crop movement. Processing and write failures are visible. Changing projects
+  remounts photo controls so pending reads cannot target another document.
 
-## Issuance, revision, and product scope
-
-### Narrow product promise
-Punch List is a photo-forward document tool, not a contractor workflow suite. It should make it unusually easy for an architect, inspector, or other author to turn room-based notes into numbered items, attach photos, and hand out a polished PDF. Contractor accounts, assignment queues, “in your court” workflows, notifications, and project-management integrations are out of scope unless the product direction changes explicitly.
-
-### Implemented issue model
-The app keeps one living working project and makes every send an immutable issued snapshot within it.
-
-- **Print PDF & issue**: Saves the snapshot, locks the working document, and opens Print/PDF. The toolbar does not expose internal `Issue 01` numbering.
-- **Correction path**: An issued project can be unlocked to correct an omission. A Correction title is prefilled, remains editable or blankable, and issuing again preserves the earlier snapshot instead of overwriting it.
-- **Next issuance**: Starting the next issuance opens the same living project with the next default Punch List title; that title is also editable or blankable.
-- **Screen history**: The bottom Issuances workspace shows lock state, editable display titles, issued date, item count, photo count, and Reprint for every saved snapshot. A toolbar action jumps directly to it.
-- **Printed history**: A full-row `End of Punch List` block follows the last item at the next available document row. It begins at the top-left with a full-width rule and indented issued title/date lines. Ten records fill the first column before a second column begins, supporting twenty issuances without splitting the block. If the final page already uses both item rows, the block starts in the first row of a new page. A Document Settings checkbox can hide the dated issuance lines while retaining the `End of Punch List` title.
-- **Stable issued document**: Each snapshot preserves document metadata, room names, item text, derived issue codes, layout, and photo versions. Editing an issuance title changes only display metadata, not snapshot contents.
-- **Backup portability**: Project backup files include working photos and all issued snapshots.
-
-### Remaining lifecycle work
-
-- **Simple state**: Explicit Open and Closed state is enough for the document product; optional closeout reasons can include Completed, Accepted as-is, Duplicate, or Not applicable.
-- **Formatting is the source of truth**: this supersedes the earlier intent to replace formatting with explicit stored state. Bold, underline, and strikethrough are the convention the printed legend already promises, and keeping state in the markup means there is nothing to fall out of sync.
-- **Safe re-import**: Missing items should enter a review step instead of being silently removed from the working record. Undo now covers the merge, and the planned outline pane removes the whole-document diff in favour of inserting pasted lines, which retires most of this risk.
-
-The issue model should preserve the narrow printable-document experience. It must not require contractor login, assignment, response, or notification workflows.
-
-## Current layout constraint
-JavaScript pagination flattens cards into two full-width document rows so cards remain the same height even when a row crosses room boundaries. The End of Punch List record consumes one complete row and moves to a new page when no complete row remains. Empty sections do not yet consume row budget and remain a known edge case.
-
+## Storage, backups, and recovery
+- Existing text keys, photo database keys, schema version 1, and backup file
+  envelope version 3 remain compatible. Older records without schemaVersion
+  and older bare-string photo entries remain supported; unknown fields survive.
+- Text saves after a short debounce and flushes synchronously on pagehide,
+  beforeunload, or hidden visibility. Recent sorts by an additive updatedAt
+  timestamp, with the old document date as a fallback for older records.
+- A failed project read never selects its key or saves defaults over it.
+  Failed text/photo persistence is shown in a persistent warning. Concurrent
+  tabs are detected and blocked from silently overwriting a changed record.
+- Undo reverses the recorded change against the current document, preserving
+  later unrelated edits. Removal, clear, import, and photo changes have a
+  30-second Undo opportunity. Restored photo bytes are written before the
+  restored image is presented as saved. Sequence counters never move backward.
+- Backup includes all stored project photos plus the currently displayed
+  photos/crops. A failed photo crop write can therefore still be backed up.
+- Backups default to individual Downloads files. An optional folder is chosen
+  using the existing full-width folder-name button beneath Save backup file.
+  Permission loss reports Downloads and offers Reconnect. Use Downloads stays
+  removed per the user's request. Folder-write failure falls back to download.
+- A completed folder write is recorded as a backup. A browser download is
+  reported and recorded as requested, with a reminder to check the file.
+  Initiating a download is not treated as proof that a file reached disk.
+- Automatic orphan-photo deletion is disabled. Recovery photos are retained
+  until explicit project deletion, avoiding cleanup that invalidates Undo or
+  depends on an unverified download. This costs storage but preserves recovery.
+- Backup load validates the envelope and document shape before selecting a
+  project. Malformed/newer files fail visibly without replacing the open
+  document. Text and photos are restored into a separate new project.
+- Project deletion keeps the established two-click confirmation and backup-age
+  disclosure. It remains permanent, including the project's photo namespace.
 
 ## Planned editing model
+A future persistent outline pane remains a view of the real model: every line
+binds to an item ID; normal typing never serializes and re-parses the whole
+project. Enter creates an item; Tab/Shift+Tab change outline level. Parsing is
+reserved for external paste/file import. This pane is not part of the current
+local reliability pass. New insertions use the next unused code rather than
+renumbering their neighbours.
 
-The next editing surface is a persistent outline pane on the right, with the
-paginated document staying on the left so the app keeps its current shape.
-
-The outline is a **view of the document model, not a serialization of it**.
-Each line binds to a real item ID and edits `description` directly: Enter mints
-a new item, Backspace on an empty line removes one, Tab and Shift+Tab move
-between room and item level, and inline formatting works as it does on the
-cards. There is no parse step during normal editing, so item identity — and
-therefore every attached photo — is never reconstructed and never at risk.
-
-Parsing remains for external paste and file import only, scoped to the pasted
-fragment rather than diffed against the whole document.
-
-Two consequences to accept deliberately: an item inserted mid-room takes the
-next unused sequence rather than renumbering its neighbours, so codes read out
-of order on the page (display order is outline order; the code is identity);
-and per-line editors make a formatting selection spanning several items harder
-than the current single editable region does.
+## Verification boundaries
+Automated unit and isolated browser checks cover legacy data, persistence,
+Undo, import identity, photo recovery, file restore, conflict handling, and
+print sizing. Final user review, real folder permission/reconnect, and native
+printer behavior remain necessary before publication. No local preview is
+itself a deployment.

@@ -12,11 +12,12 @@ export default function ItemCard({
   onRemove,
   onPositionChange,
   persistPhotos = true,
+  onPhotoError,
 }) {
   const cardClass = ["item-card", `item-card--${density}`].join(" ");
 
   return (
-    <div className={cardClass}>
+    <div className={cardClass} data-item-id={item.id} data-issue-code={issueCode}>
       <div className="item-text">
         <div className="item-num" style={issueCodeStyle}>
           {issueCode}
@@ -27,6 +28,7 @@ export default function ItemCard({
           value={item.description}
           onChange={(html) => onDescChange(html)}
           placeholder="Click here to enter description"
+          ariaLabel={`Description for item ${issueCode}`}
         />
         <button
           className="item-remove"
@@ -47,6 +49,7 @@ export default function ItemCard({
         onRemove={() => onPhoto(null, null)}
         onPositionChange={onPositionChange}
         persistToProject={persistPhotos}
+        onError={onPhotoError}
       />
     </div>
   );

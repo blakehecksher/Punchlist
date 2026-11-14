@@ -30,3 +30,9 @@ dev.stderr.log
 
 #JSON Exports
 JSON Exports/
+test-results/
+playwright-report/
+
+# Local QA captures may include browser-local project names.
+docs/audits/2026-11-13-ux-review/
+docs/local-review/

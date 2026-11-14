@@ -9,7 +9,7 @@ export const SUMMARY_ROWS_OTHER = 30;
 export const MAX_SITE_CONDITIONS_WITH_FIRST_PAGE_ITEMS = 6;
 export const FIRST_PAGE_ROWS_WITH_SITE_CONDITIONS = 1;
 const SUMMARY_DESC_CHARS_PER_LINE = 125;
-const MAX_SUMMARY_LINE_SPAN = 3;
+const EMPTY_ROOM_ROW_COST = 0.25;
 
 function buildSections(data) {
   return [
@@ -57,7 +57,7 @@ function estimateSummaryEntryRows(entry) {
       0,
     );
 
-  return Math.max(1, Math.min(estimatedRows, MAX_SUMMARY_LINE_SPAN));
+  return Math.max(1, estimatedRows);
 }
 
 export function paginateSummary(entries) {
@@ -139,7 +139,7 @@ export function paginateDetail(data, layout, options = {}) {
 
   const flushRowGroup = () => {
     if (!openRowGroup) return;
-    if (rowsUsed >= rowsForPage()) flushPage();
+    if (rowsUsed + 1 > rowsForPage()) flushPage();
     currentPage.push({
       type: "rowGroup",
       sections: openRowGroup.sections,
@@ -159,6 +159,10 @@ export function paginateDetail(data, layout, options = {}) {
   sections.forEach((section) => {
     if (section.items.length === 0) {
       flushRowGroup();
+      // An empty room still prints its heading and occupies screen space.
+      // The empty General control is screen-only and keeps its old zero cost.
+      const cost = section.kind === "generalNotes" ? 0 : EMPTY_ROOM_ROW_COST;
+      if (cost && rowsUsed + cost > rowsForPage()) flushPage();
       currentPage.push({
         type: "sectionEmpty",
         section: {
@@ -168,6 +172,7 @@ export function paginateDetail(data, layout, options = {}) {
         },
         columns,
       });
+      rowsUsed += cost;
       return;
     }
 
@@ -176,7 +181,7 @@ export function paginateDetail(data, layout, options = {}) {
 
     while (startIndex < section.items.length) {
       if (!openRowGroup) {
-        if (rowsUsed >= rowsForPage()) flushPage();
+        if (rowsUsed + 1 > rowsForPage()) flushPage();
         openRowGroup = createRowGroup();
       }
 
@@ -203,7 +208,7 @@ export function paginateDetail(data, layout, options = {}) {
 
   flushRowGroup();
   if (includeDocumentEnd) {
-    if (rowsUsed >= rowsForPage()) flushPage();
+    if (rowsUsed + 1 > rowsForPage()) flushPage();
     currentPage.push({ type: "documentEnd" });
     rowsUsed += 1;
   }

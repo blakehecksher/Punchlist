@@ -12,6 +12,7 @@
 
 import { DEFAULT_LAYOUT } from "./layout.js";
 import { getCurrentDateLabel, makeBlankProjectData } from "./projectData.js";
+import { EXAMPLE_CABINET_PHOTO } from "./examplePhoto.js";
 
 export const EXAMPLE_VERSION = 3;
 
@@ -47,7 +48,7 @@ function makeExampleEntries(prefix, entries) {
     id: `${prefix}-${index + 1}`,
     issueSeq: index + 1,
     description,
-    photo: null,
+    photo: prefix === "example-kitchen" && index === 0 ? EXAMPLE_CABINET_PHOTO : null,
     photoPosition: null,
   }));
 }

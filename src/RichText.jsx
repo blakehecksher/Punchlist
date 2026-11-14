@@ -1,4 +1,5 @@
-import { useRef, useLayoutEffect, useEffect, useCallback } from "react";
+import { useRef, useLayoutEffect, useEffect, useCallback, useState } from "react";
+import { createPortal } from "react-dom";
 
 /**
  * Sanitize pasted HTML to only keep inline formatting tags (b, i, u, s).
@@ -26,7 +27,7 @@ function sanitizeNode(node) {
       result += inner ? `<i>${inner}</i>` : "";
     } else if (tag === "U") {
       result += inner ? `<u>${inner}</u>` : "";
-    } else if (tag === "X" || tag === "DEL" || tag === "STRIKE") {
+    } else if (tag === "S" || tag === "X" || tag === "DEL" || tag === "STRIKE") {
       result += inner ? `<s>${inner}</s>` : "";
     } else if (tag === "BR") {
       result += "<br>";
@@ -40,7 +41,10 @@ function sanitizeNode(node) {
         wrapped = `<u>${wrapped}</u>`;
       if (/text-decoration[^;]*line-through/.test(style))
         wrapped = `<s>${wrapped}</s>`;
+      const block = /^(P|DIV|LI|H[1-6])$/.test(tag);
+      if (block && result && !result.endsWith("<br>")) result += "<br>";
       result += wrapped;
+      if (block && wrapped && !result.endsWith("<br>")) result += "<br>";
     }
   }
   return result;
@@ -54,14 +58,16 @@ function sanitizePastedHtml(html) {
   return result;
 }
 
-export default function RichText({ value, onChange, placeholder, className }) {
+export default function RichText({ value, onChange, placeholder, className, ariaLabel, toolbar = true }) {
   const ref = useRef(null);
+  const toolsRef = useRef(null);
+  const [editing, setEditing] = useState(false);
   const lastHtml = useRef(value || "");
 
   // Set initial content synchronously before paint to avoid flash.
   useLayoutEffect(() => {
     if (ref.current) {
-      ref.current.innerHTML = value || "";
+      ref.current.innerHTML = sanitizePastedHtml(value || "");
       lastHtml.current = value || "";
     }
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
@@ -71,7 +77,7 @@ export default function RichText({ value, onChange, placeholder, className }) {
     if (!ref.current) return;
     const current = value || "";
     if (current !== lastHtml.current) {
-      ref.current.innerHTML = current;
+      ref.current.innerHTML = sanitizePastedHtml(current);
       lastHtml.current = current;
     }
   }, [value]);
@@ -90,6 +96,10 @@ export default function RichText({ value, onChange, placeholder, className }) {
 
   const handleKeyDown = useCallback(
     (e) => {
+      if (e.altKey && e.key === "F10") {
+        e.preventDefault();
+        toolsRef.current?.querySelector("button")?.focus();
+      }
       if ((e.ctrlKey || e.metaKey) && !e.altKey) {
         switch (e.key.toLowerCase()) {
           case "b":
@@ -138,15 +148,51 @@ export default function RichText({ value, onChange, placeholder, className }) {
   );
 
   return (
+    <>
     <div
       ref={ref}
       contentEditable
+      role="textbox"
+      aria-label={ariaLabel || placeholder || "Editable text"}
+      aria-multiline="true"
+      aria-keyshortcuts="Control+B Control+U Control+Shift+X Alt+F10"
       className={className}
       data-placeholder={placeholder}
       onInput={emitChange}
       onKeyDown={handleKeyDown}
       onPaste={handlePaste}
+      onFocus={() => setEditing(true)}
+      onBlur={(event) => {
+        emitChange();
+        if (!toolsRef.current?.contains(event.relatedTarget)) setEditing(false);
+      }}
       suppressContentEditableWarning
     />
+    {toolbar && editing && createPortal(
+      <div className="editing-tools" ref={toolsRef} role="toolbar" aria-label={`Format ${ariaLabel || "text"}`}
+        onBlur={(event) => {
+          if (!toolsRef.current?.contains(event.relatedTarget) && event.relatedTarget !== ref.current) setEditing(false);
+        }}>
+        <span>{ariaLabel || "Format item"}</span>
+        {[["underline", "New"], ["bold", "Revised"], ["strikeThrough", "Complete"]].map(([command, label]) => (
+          <button key={command} type="button" onMouseDown={(event) => event.preventDefault()}
+            onClick={() => {
+              const selection = window.getSelection();
+              if (!ref.current.contains(selection?.anchorNode) || selection.isCollapsed) {
+                const range = document.createRange();
+                range.selectNodeContents(ref.current);
+                selection.removeAllRanges();
+                selection.addRange(range);
+              }
+              document.execCommand(command);
+              emitChange();
+              ref.current.focus();
+            }}>{label}</button>
+        ))}
+        <button type="button" aria-label="Close formatting toolbar" onMouseDown={(event) => event.preventDefault()}
+          onClick={() => { ref.current.blur(); setEditing(false); }}>Done</button>
+      </div>, document.body
+    )}
+    </>
   );
 }

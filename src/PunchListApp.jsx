@@ -1,21 +1,17 @@
-import { useReducer, useRef, useEffect, useCallback, useState } from "react";
+import { useReducer, useRef, useEffect, useLayoutEffect, useCallback, useState } from "react";
 import {
   idbGetAllPhotos,
   idbSetPhoto,
   idbClearAll,
-  idbListPhotoIds,
-  idbDeletePhotos,
   idbCopyProjectPhotos,
 } from "./idb.js";
 import { requestPersistentStorage } from "./storage.js";
 import {
   chooseBackupFolder,
-  clearBackupFolder,
   getBackupFolderStatus,
   isFolderChoiceSupported,
   reconnectBackupFolder,
 } from "./backupLocation.js";
-import { findOrphanPhotoIds, selectRecoverableOrphans } from "./photoGc.js";
 import {
   convertHtmlToImportText,
   hasStructuredImportHtml,
@@ -55,8 +51,9 @@ import {
   setActiveId,
   migrateLegacy,
   recordBackup,
+  recordBackupDownload,
 } from "./projectStore.js";
-import { makeItem } from "./items.js";
+import { makeItem, uid } from "./items.js";
 import {
   getCurrentDateLabel,
   makeBlankProjectData,
@@ -69,7 +66,11 @@ import {
   STARTER_OUTLINE,
   refreshExampleFixture,
 } from "./exampleProject.js";
-import { mergeImportedNotes, summarizeMerge } from "./mergeNotes.js";
+import { mergeImportedNotes } from "./mergeNotes.js";
+import { identifyImportedItems } from "./importReview.js";
+import { allItems, undoChange } from "./undoPatch.js";
+import WorkspaceTools from "./WorkspaceTools.jsx";
+import AutoTextArea from "./AutoTextArea.jsx";
 import "./styles.css";
 
 // Named prefixes such as EXT and the 000 missing-number fallback sort before
@@ -344,6 +345,7 @@ function reducer(state, action) {
         title: state.title,
         date: state.date,
         firm: state.firm,
+        nextGeneralIssueSeq: getNextIssueSeq(state.generalNotes, state.nextGeneralIssueSeq),
         // Density / summary / photo toggles are view preferences, not punch
         // list content, so clearing the body should not reset them.
         layout: normalizeLayout(state.layout),
@@ -397,7 +399,21 @@ function HelpIcon() {
 }
 
 export default function PunchListApp() {
-  const [data, dispatch] = useReducer(reducer, EXAMPLE_PROJECT);
+  const [data, rawDispatch] = useReducer(reducer, EXAMPLE_PROJECT);
+  const dataRef = useRef(EXAMPLE_PROJECT);
+  const readyRef = useRef(false);
+  const dirtyRef = useRef(false);
+  const storedRevision = useRef(null);
+  const loadSerial = useRef(0);
+  const [ready, setReady] = useState(false);
+  const [photoError, setPhotoError] = useState("");
+  const [conflict, setConflict] = useState(false);
+  const photoQueue = useRef(Promise.resolve());
+  const pendingFocusItem = useRef(null);
+  const [importReview, setImportReview] = useState(null);
+  const [removeMissing, setRemoveMissing] = useState(false);
+  const [fitWidth, setFitWidth] = useState(false);
+  const [overflowItems, setOverflowItems] = useState([]);
   const [saveStatus, setSaveStatus] = useReducer((_, value) => value, "");
   const saveTimer = useRef(null);
   const [importOpen, setImportOpen] = useState(false);
@@ -439,7 +455,66 @@ export default function PunchListApp() {
   });
   const activeIdRef = useRef(null);
 
+  const dispatch = useCallback((action) => {
+    dataRef.current = reducer(dataRef.current, action);
+    if (action.type !== "load") dirtyRef.current = true;
+    // Actions that add records generate IDs. Compute once so the synchronous
+    // save/photo refs and React always share the very same record identities.
+    rawDispatch({ type: "load", data: dataRef.current });
+  }, []);
+
   const refreshIndex = () => setProjects(loadIndex());
+
+  useLayoutEffect(() => {
+    if (!pendingFocusItem.current) return;
+    const card = [...document.querySelectorAll("[data-item-id]")].find((element) => element.dataset.itemId === pendingFocusItem.current);
+    const editor = card?.querySelector('[contenteditable="true"]');
+    if (editor) {
+      pendingFocusItem.current = null;
+      editor.scrollIntoView({ block: "center" });
+      editor.focus({ preventScroll: true });
+    }
+  }, [data]);
+
+  const flushSave = useCallback(() => {
+    clearTimeout(saveTimer.current);
+    if (!readyRef.current || !activeIdRef.current || !dirtyRef.current) return true;
+    try {
+      const current = JSON.stringify(loadProjectData(activeIdRef.current));
+      if (storedRevision.current !== current) {
+        setConflict(true);
+        setSaveError("Another tab changed this punch list. Your edits are kept here. Save a backup of your edits, then reopen the project to load the other copy.");
+        return false;
+      }
+      saveProjectData(activeIdRef.current, stripPhotos(dataRef.current));
+      storedRevision.current = JSON.stringify(loadProjectData(activeIdRef.current));
+      dirtyRef.current = false;
+      setSaveError("");
+      setSaveStatus("Saved in this browser");
+      refreshIndex();
+      return true;
+    } catch (error) {
+      setSaveStatus("");
+      setSaveError(error?.name === "QuotaExceededError"
+        ? "Out of browser storage — your latest edits could not be saved. Save a backup now."
+        : "This punch list could not be saved in this browser. Your edits are still here; save a backup now.");
+      return false;
+    }
+  }, []);
+
+  const activateProject = useCallback((id, normalized) => {
+    activeIdRef.current = id;
+    storedRevision.current = JSON.stringify(loadProjectData(id));
+    dirtyRef.current = false;
+    readyRef.current = true;
+    setActiveIdState(id);
+    setActiveId(id);
+    setReady(true);
+    setConflict(false);
+    setSaveError("");
+    setPhotoError("");
+    dispatch({ type: "load", data: normalized });
+  }, [dispatch]);
 
   // Best-effort storage is evictable: the browser may drop every project and
   // photo without warning when the disk fills. Ask once per load to be exempt.
@@ -460,69 +535,64 @@ export default function PunchListApp() {
   }, [refreshBackupFolder]);
 
   useEffect(() => {
+    const serial = ++loadSerial.current;
     (async () => {
       try {
         migrateLegacy();
-
-        let id = getActiveId();
         const index = loadIndex();
-
-        if (!id || !index.find((entry) => entry.id === id)) {
-          if (index.length > 0) {
-            id = index[index.length - 1].id;
-          } else {
-            id = createProject(EXAMPLE_PROJECT);
-          }
-          setActiveId(id);
-        }
-
-        activeIdRef.current = id;
-        setActiveIdState(id);
-        setProjects(loadIndex());
-
+        const savedId = getActiveId();
+        const id = index.some((entry) => entry.id === savedId) ? savedId
+          : index.at(-1)?.id || createProject(EXAMPLE_PROJECT);
         const stored = loadProjectData(id);
-        if (stored) {
-          const loadable = refreshExampleFixture(stored);
-          if (loadable !== stored) saveProjectData(id, stripPhotos(loadable));
-          const photos = await idbGetAllPhotos(id);
-          const normalized = normalizeStoredData(loadable, photos);
-          dispatch({ type: "load", data: normalized });
-          if (normalized.isExample) {
-            setImportText(STARTER_OUTLINE);
-            setImportOpen(true);
-          }
-          setSaveStatus("Loaded");
-          setTimeout(() => setSaveStatus(""), 1500);
+        if (!stored) throw new Error("The saved project could not be read. Its stored copy has not been changed.");
+        const loadable = refreshExampleFixture(stored);
+        const photos = await idbGetAllPhotos(id);
+        const normalized = normalizeStoredData(loadable, photos);
+        if (serial !== loadSerial.current) return;
+        if (loadable !== stored) saveProjectData(id, stripPhotos(loadable));
+        activateProject(id, normalized);
+        setProjects(loadIndex());
+        setImportText(normalized.isExample ? STARTER_OUTLINE : "");
+        setImportOpen(false);
+      } catch (error) {
+        if (serial === loadSerial.current) {
+          setProjects(loadIndex());
+          setSaveError(error.message || "Your saved project could not be opened. Its stored copy has not been changed.");
         }
-      } catch {
-        // Corrupt storage: keep the in-memory defaults.
       }
     })();
-  }, []);
+    return () => { loadSerial.current += 1; };
+  }, [activateProject]);
 
   useEffect(() => {
-    if (!activeIdRef.current) return;
+    if (!readyRef.current || !dirtyRef.current) return;
+    setSaveStatus("Saving…");
     clearTimeout(saveTimer.current);
-    saveTimer.current = setTimeout(() => {
-      try {
-        saveProjectData(activeIdRef.current, stripPhotos(data));
-        refreshIndex();
-        setSaveError("");
-        setSaveStatus("Saved");
-        setTimeout(() => setSaveStatus(""), 1500);
-      } catch (error) {
-        // Usually the localStorage quota. Silently dropping this left the user
-        // typing into a document that had stopped being written to disk.
-        setSaveStatus("");
-        setSaveError(
-          error?.name === "QuotaExceededError"
-            ? "Out of browser storage — this punch list is no longer being saved. Save a backup file now, then delete a project you no longer need."
-            : "This punch list could not be saved to the browser. Save a backup file now.",
-        );
-      }
-    }, 800);
+    saveTimer.current = setTimeout(flushSave, 300);
     return () => clearTimeout(saveTimer.current);
-  }, [data]);
+  }, [data, flushSave]);
+
+  useEffect(() => {
+    const hidden = () => { if (document.visibilityState === "hidden") flushSave(); };
+    const leaving = () => { flushSave(); };
+    const external = (event) => {
+      if (event.key === `punch_list_document_${activeIdRef.current}` &&
+          event.newValue !== storedRevision.current) {
+        setConflict(true);
+        setSaveError("This punch list changed in another tab. Save a backup of any edits here, then reopen it to load the other copy.");
+      }
+    };
+    window.addEventListener("pagehide", leaving);
+    window.addEventListener("beforeunload", leaving);
+    document.addEventListener("visibilitychange", hidden);
+    window.addEventListener("storage", external);
+    return () => {
+      window.removeEventListener("pagehide", leaving);
+      window.removeEventListener("beforeunload", leaving);
+      document.removeEventListener("visibilitychange", hidden);
+      window.removeEventListener("storage", external);
+    };
+  }, [flushSave]);
 
   useEffect(() => {
     try {
@@ -538,43 +608,50 @@ export default function PunchListApp() {
    * Every project switch repoints activeIdRef, so a queued save from the
    * outgoing project would otherwise land under the incoming project's key.
    */
-  const persistActiveProject = useCallback((snapshot) => {
-    clearTimeout(saveTimer.current);
-    if (!activeIdRef.current) return;
+  const persistActiveProject = useCallback(() => flushSave(), [flushSave]);
+
+  const captureUndo = useCallback((label, before, after) => {
+    clearTimeout(undoTimer.current);
+    setUndoState({ label, before, after });
+    undoTimer.current = setTimeout(() => setUndoState(null), 30000);
+  }, []);
+
+  const undoable = useCallback((label, action) => {
+    const before = dataRef.current;
+    const after = reducer(before, action);
+    captureUndo(label, before, after);
+    dispatch({ type: "load", data: after });
+    dirtyRef.current = true;
+  }, [captureUndo, dispatch]);
+
+  const queuePhoto = useCallback((projectId, itemId, entry) => {
+    const write = photoQueue.current.catch(() => {}).then(() => idbSetPhoto(projectId, itemId, entry));
+    photoQueue.current = write;
+    return write;
+  }, []);
+
+  const handleUndo = useCallback(async () => {
+    if (!undoState) return;
+    const projectId = activeIdRef.current;
+    const restored = undoChange(undoState.before, undoState.after, dataRef.current);
+    const currentItems = new Map(allItems(dataRef.current).map((item) => [item.id, item]));
     try {
-      saveProjectData(activeIdRef.current, stripPhotos(snapshot));
-      setSaveError("");
+      await Promise.all(allItems(restored).filter((item) => {
+        const current = currentItems.get(item.id);
+        return (!current || current.photo !== item.photo ||
+          JSON.stringify(current.photoPosition) !== JSON.stringify(item.photoPosition));
+      }).map((item) => queuePhoto(projectId, item.id, { dataUrl: item.photo || null, position: item.photoPosition })));
+      if (activeIdRef.current !== projectId) return;
+      const latest = undoChange(undoState.before, undoState.after, dataRef.current);
+      dispatch({ type: "load", data: latest });
+      dirtyRef.current = true;
+      clearTimeout(undoTimer.current);
+      setUndoState(null);
+      setSaveStatus("Change undone");
     } catch {
-      setSaveError(
-        "The previous punch list could not be saved before switching. Reopen it and save a backup file.",
-      );
+      setPhotoError("The photo could not be restored. Undo is still available — try again or save a backup.");
     }
-  }, []);
-
-  /**
-   * Remember the document as it stands so the next change can be taken back.
-   *
-   * Photos are not deleted on removal any more, so restoring this snapshot
-   * restores the item's photo with it — in memory now and from IndexedDB
-   * after a reload, because the photo was never removed from either.
-   */
-  const captureUndo = useCallback((label, snapshot) => {
-    clearTimeout(undoTimer.current);
-    setUndoState({ label, data: snapshot });
-    undoTimer.current = setTimeout(() => setUndoState(null), 15000);
-  }, []);
-
-  const handleUndo = useCallback(() => {
-    clearTimeout(undoTimer.current);
-    setUndoState((previous) => {
-      if (previous) {
-        dispatch({ type: "load", data: previous.data });
-        setSaveStatus("Change undone");
-        setTimeout(() => setSaveStatus(""), 1500);
-      }
-      return null;
-    });
-  }, []);
+  }, [undoState, queuePhoto, dispatch]);
 
   useEffect(() => () => clearTimeout(undoTimer.current), []);
 
@@ -595,87 +672,81 @@ export default function PunchListApp() {
     }
   }, []);
 
-  const handlePositionChange = useCallback(
-    (itemId, position) => {
-      dispatch({ type: "setPhotoPosition", id: itemId, position });
+  const handlePhotoChange = useCallback(async (itemId, dataUrl, position) => {
+    const projectId = activeIdRef.current;
+    const item = allItems(dataRef.current).find((entry) => entry.id === itemId);
+    if (!item || !readyRef.current) return false;
+    try {
+      await queuePhoto(projectId, itemId, { dataUrl, position });
+      if (activeIdRef.current !== projectId) return false;
+      undoable(dataUrl ? (item.photo ? "Photo replaced" : "Photo added") : "Photo removed",
+        { type: "setPhoto", id: itemId, dataUrl, position });
+      setPhotoError("");
+      return true;
+    } catch {
+      setPhotoError("This photo could not be saved. The previous photo has been kept. Check browser storage and try again.");
+      return false;
+    }
+  }, [queuePhoto, undoable]);
 
-      const findPhoto = () => {
-        for (const note of data.generalNotes) {
-          if (note.id === itemId) return note.photo;
-        }
-        for (const room of data.rooms) {
-          for (const item of room.items) {
-            if (item.id === itemId) return item.photo;
-          }
-        }
-        return null;
-      };
+  const handlePositionChange = useCallback((itemId, position) => {
+    const item = allItems(dataRef.current).find((entry) => entry.id === itemId);
+    if (!item?.photo) return;
+    dispatch({ type: "setPhotoPosition", id: itemId, position });
+    queuePhoto(activeIdRef.current, itemId, { dataUrl: item.photo, position })
+      .then(() => setPhotoError(""))
+      .catch(() => setPhotoError("The photo crop could not be saved. Save a backup to keep the crop shown here, then try again."));
+  }, [dispatch, queuePhoto]);
 
-      const dataUrl = findPhoto();
-      if (dataUrl && activeIdRef.current) {
-        idbSetPhoto(activeIdRef.current, itemId, { dataUrl, position }).catch(
-          () => {},
-        );
-      }
-    },
-    [data],
-  );
-
-  const switchToProject = useCallback(
-    async (id) => {
-      persistActiveProject(data);
-
-      activeIdRef.current = id;
-      setActiveIdState(id);
-      setActiveId(id);
-
-      try {
-        const stored = loadProjectData(id);
-        if (stored) {
-          const loadable = refreshExampleFixture(stored);
-          if (loadable !== stored) saveProjectData(id, stripPhotos(loadable));
-          const photos = await idbGetAllPhotos(id);
-          const normalized = normalizeStoredData(loadable, photos);
-          dispatch({
-            type: "load",
-            data: normalized,
-          });
-          setImportOpen(Boolean(normalized.isExample));
-          setImportText(normalized.isExample ? STARTER_OUTLINE : "");
-          setImportStatus("");
-          setHelpOpen(false);
-        }
-      } catch {
-        // Ignore corrupt storage.
-      }
-
+  const switchToProject = useCallback(async (id) => {
+    if (!persistActiveProject() && !conflict) return;
+    const serial = ++loadSerial.current;
+    try {
+      await photoQueue.current.catch(() => {});
+      const stored = loadProjectData(id);
+      if (!stored) throw new Error("This project could not be read. Your current project and the stored copy are unchanged.");
+      const loadable = refreshExampleFixture(stored);
+      const photos = await idbGetAllPhotos(id);
+      const normalized = normalizeStoredData(loadable, photos);
+      if (serial !== loadSerial.current) return;
+      if (!conflict && !persistActiveProject()) return;
+      if (loadable !== stored) saveProjectData(id, stripPhotos(loadable));
+      activateProject(id, normalized);
+      setImportOpen(false);
+      setImportText(normalized.isExample ? STARTER_OUTLINE : "");
+      setImportStatus("");
+      setImportReview(null);
+      setHelpOpen(false);
       refreshIndex();
       setSidebarOpen(false);
-    },
-    [data, persistActiveProject],
-  );
+    } catch (error) {
+      setSaveError(error.message || "This project could not be opened. Your current project is unchanged.");
+    }
+  }, [activateProject, persistActiveProject, conflict]);
 
   const handleNewProject = useCallback(() => {
-    persistActiveProject(data);
-
-    const blankData = makeBlankProjectData();
-    const id = createProject(blankData);
-    activeIdRef.current = id;
-    setActiveIdState(id);
-    setActiveId(id);
-    dispatch({ type: "load", data: blankData });
-    refreshIndex();
-    setSidebarOpen(false);
-    setImportText("");
-    setImportStatus("");
-    setImportOpen(true);
-    setHelpOpen(false);
-  }, [data, persistActiveProject]);
+    if (!persistActiveProject()) return;
+    loadSerial.current += 1;
+    try {
+      const blankData = makeBlankProjectData();
+      const id = createProject(blankData);
+      activateProject(id, blankData);
+      refreshIndex();
+      setSidebarOpen(false);
+      setImportText("");
+      setImportStatus("");
+      setImportReview(null);
+      setImportOpen(true);
+      setHelpOpen(false);
+    } catch {
+      setSaveError("A new project could not be saved. Your current project is unchanged. Save a backup and check available browser storage.");
+    }
+  }, [activateProject, persistActiveProject]);
 
   const handleDuplicate = useCallback(async () => {
-    const sourceData = data;
-    persistActiveProject(sourceData);
-
+    const sourceData = dataRef.current;
+    if (!persistActiveProject()) return;
+    const serial = ++loadSerial.current;
     const sourceId = activeIdRef.current;
     const copy = {
       ...stripPhotos(sourceData),
@@ -684,22 +755,22 @@ export default function PunchListApp() {
         : "Untitled punch list (copy)",
       date: getCurrentDateLabel(),
     };
-    const id = createProject(copy);
-
-    // Item IDs carry over, so the photos have to be copied under the new
-    // project's key namespace or the duplicate comes out with none.
-    await idbCopyProjectPhotos(sourceId, id).catch(() => {});
-
-    activeIdRef.current = id;
-    setActiveIdState(id);
-    setActiveId(id);
-    dispatch({
-      type: "load",
-      data: { ...sourceData, project: copy.project, date: copy.date },
-    });
-    refreshIndex();
-    setSidebarOpen(false);
-  }, [data, persistActiveProject]);
+    const id = uid();
+    try {
+      await photoQueue.current.catch(() => {});
+      await idbCopyProjectPhotos(sourceId, id);
+      await Promise.all(allItems(sourceData).map((item) => queuePhoto(id, item.id,
+        { dataUrl: item.photo || null, position: item.photoPosition || null })));
+      createProject(copy, id);
+      if (serial !== loadSerial.current) { refreshIndex(); return; }
+      if (!persistActiveProject()) return;
+      activateProject(id, { ...sourceData, project: copy.project, date: copy.date });
+      refreshIndex();
+      setSidebarOpen(false);
+    } catch {
+      setPhotoError("The duplicate could not be saved with all its photos. Your original project is unchanged. Check browser storage and try again.");
+    }
+  }, [persistActiveProject, activateProject, queuePhoto]);
 
   const handleDeleteProject = useCallback(async (id) => {
     const wasActive = activeIdRef.current === id;
@@ -722,10 +793,7 @@ export default function PunchListApp() {
         date: getCurrentDateLabel(),
       };
       const nextId = createProject(exampleData);
-      activeIdRef.current = nextId;
-      setActiveIdState(nextId);
-      setActiveId(nextId);
-      dispatch({ type: "load", data: exampleData });
+      activateProject(nextId, exampleData);
       refreshIndex();
       setImportText(STARTER_OUTLINE);
       setImportStatus("");
@@ -733,21 +801,10 @@ export default function PunchListApp() {
       return;
     }
 
-    activeIdRef.current = next.id;
-    setActiveIdState(next.id);
-    setActiveId(next.id);
-    try {
-      const stored = loadProjectData(next.id);
-      const photos = await idbGetAllPhotos(next.id);
-      dispatch({
-        type: "load",
-        data: normalizeStoredData(stored || makeBlankProjectData(), photos),
-      });
-    } catch {
-      dispatch({ type: "load", data: makeBlankProjectData() });
-    }
-    refreshIndex();
-  }, []);
+    readyRef.current = false;
+    dirtyRef.current = false;
+    await switchToProject(next.id);
+  }, [switchToProject, activateProject]);
 
   const handleImportFile = useCallback(async (event) => {
     const file = event.target.files?.[0];
@@ -770,46 +827,43 @@ export default function PunchListApp() {
     }
   }, []);
 
+  const applyImport = useCallback((parsed, remove = false) => {
+    const current = dataRef.current;
+    if (current.isExample) {
+      if (!persistActiveProject()) return;
+      const imported = mergeImportedNotes(makeBlankProjectData(), parsed, { removeMissing: false }).data;
+      const id = createProject(imported);
+      activateProject(id, imported);
+    } else {
+      const { data: after, counts } = mergeImportedNotes(current, parsed, { removeMissing: remove });
+      undoable(`Imported: ${counts.updatedCount} matched, ${counts.newCount} added, ${counts.removedCount} removed`, { type: "load", data: after });
+    }
+    setImportText("");
+    setImportReview(null);
+    setImportStatus("");
+    setImportOpen(false);
+    setSaveStatus("Import complete");
+  }, [persistActiveProject, activateProject, undoable]);
+
   const handleImportSubmit = useCallback(() => {
     try {
-      const parsed = parseImportText(importText);
-
-      if (data.isExample) {
-        persistActiveProject(data);
-        const blankData = makeBlankProjectData();
-        const importedData = mergeImportedNotes(blankData, parsed).data;
-        const id = createProject(importedData);
-
-        activeIdRef.current = id;
-        setActiveIdState(id);
-        setActiveId(id);
-        dispatch({ type: "load", data: importedData });
-        refreshIndex();
-        setImportText("");
-        setImportStatus("");
-        setImportOpen(false);
-        setSaveStatus("Punch list created");
-        setTimeout(() => setSaveStatus(""), 1800);
+      const current = dataRef.current;
+      const parsed = identifyImportedItems(current, parseImportText(importText));
+      if (!allItems(current).length || current.isExample) {
+        applyImport(parsed);
         return;
       }
-
-      captureUndo("Import merged", data);
-      dispatch({ type: "mergeNotes", payload: parsed });
-      setImportStatus(summarizeMerge(parsed, data));
-      // The panel stays open: the status it just set is rendered inside it,
-      // so closing here threw away the only report of what was imported.
-      setImportText("");
-    } catch (error) {
-      setImportStatus(
-        error instanceof Error ? error.message : "Import failed.",
-      );
-    }
-  }, [captureUndo, data, importText, persistActiveProject]);
+      setRemoveMissing(false);
+      setImportReview({ parsed, baseline: current });
+      setImportStatus("");
+    } catch (error) { setImportStatus(error.message || "Import failed."); }
+  }, [applyImport, importText]);
 
   const handleOpenImport = useCallback(() => {
     setImportOpen(true);
     setHelpOpen(false);
     setImportStatus("");
+    setImportReview(null);
     if (data.isExample && !importText.trim()) {
       setImportText(STARTER_OUTLINE);
     }
@@ -858,7 +912,7 @@ export default function PunchListApp() {
     dispatch({ type: "sortRooms" });
     setSaveStatus("Rooms sorted");
     setTimeout(() => setSaveStatus(""), 1500);
-  }, []);
+  }, [dispatch]);
 
   const handleCopyNotes = useCallback(async () => {
     try {
@@ -871,18 +925,9 @@ export default function PunchListApp() {
     }
   }, [data]);
 
-  /**
-   * Write a backup file, then collect photos whose items are gone.
-   *
-   * Deleting a photo from IndexedDB cannot be undone, so nothing is deleted
-   * until its bytes are provably inside the file that was just written: the
-   * backup carries every photo under the project's key prefix, orphans
-   * included, and loading that file restores them. Anything not in the
-   * payload is left alone.
-   *
-   * Resolves with the file name written.
-   */
-  const backupAndSweep = useCallback(async (snapshot, options = {}) => {
+  // Back up the visible document and retained photos. A requested download
+  // cannot prove a file exists, so backup never purges recovery data.
+  const writeBackup = useCallback(async (snapshot, options = {}) => {
     // The example is a practice project. An automatic download from it works
     // against "explore freely"; an explicit Save to file still writes one.
     if (options.skipExample && snapshot.isExample) return "";
@@ -891,32 +936,13 @@ export default function PunchListApp() {
     // project's photos into the export.
     if (!projectId) throw new Error("No active project");
 
-    const { filename, photos, toFolder } = await saveProjectToFile(
-      projectId,
-      stripPhotos(snapshot),
-    );
-    const location = toFolder ? backupFolderName : "Downloads";
-
-    try {
-      const storedIds = await idbListPhotoIds(projectId);
-      const collectable = selectRecoverableOrphans(
-        findOrphanPhotoIds(snapshot, storedIds),
-        photos,
-      );
-      if (collectable.length > 0) {
-        await idbDeletePhotos(projectId, collectable);
-      }
-    } catch {
-      // Cleanup is housekeeping. The backup already succeeded, and leaving
-      // orphans in place costs space but never data.
-    }
-
-    recordBackup(projectId);
-    // The sidebar renders a cached copy of the index, so the delete
-    // confirmation would keep reporting the pre-backup age without this.
+    await photoQueue.current.catch(() => {});
+    const { filename, toFolder } = await saveProjectToFile(projectId, snapshot);
+    const location = toFolder ? backupFolderName || "chosen folder" : "Downloads";
+    if (toFolder) recordBackup(projectId);
+    else recordBackupDownload(projectId);
     setProjects(loadIndex());
-
-    return location ? `${filename} → ${location}` : filename;
+    return `${toFolder ? "Backup saved" : "Backup download started"}: ${filename} → ${location}`;
   }, [backupFolderName]);
 
   /**
@@ -971,29 +997,18 @@ export default function PunchListApp() {
     );
   }, [announceBackup, refreshBackupFolder]);
 
-  const handleUseDownloadFolder = useCallback(async () => {
-    try {
-      await clearBackupFolder();
-    } catch {
-      // The handle is unusable either way; the fallback already covers it.
-    }
-    setSaveError("");
-    setBackupFolder({ name: null, permission: "none" });
-    announceBackup("Backups will be saved to your download folder", 4000);
-  }, [announceBackup]);
-
   const handleSaveToFile = useCallback(async () => {
     try {
-      const filename = await backupAndSweep(data);
-      setSaveError("");
-      announceBackup(`Saved ${filename}`, 4000);
+      const filename = await writeBackup(data);
+      if (!dirtyRef.current) setSaveError("");
+      announceBackup(filename, 8000);
     } catch {
       announceBackup("");
       setSaveError(
         "The backup file could not be written. Check that downloads are allowed for this site, then try again.",
       );
     }
-  }, [announceBackup, backupAndSweep, data]);
+  }, [announceBackup, writeBackup, data]);
 
   const handleLoadFromFile = useCallback(
     async (event) => {
@@ -1005,35 +1020,28 @@ export default function PunchListApp() {
         const { data: fileData, photos } = await loadProjectFromFile(file);
 
         // Save current project first
-        persistActiveProject(data);
-
-        // Create a new project from the file
-        const id = createProject(fileData);
-        activeIdRef.current = id;
-        setActiveIdState(id);
-        setActiveId(id);
+        if (!persistActiveProject()) return;
+        const normalizedFile = normalizeStoredData(fileData, photos);
+        const id = uid();
 
         // Restore photos into IndexedDB
         await restorePhotosToIdb(id, photos);
 
         // Load with photos merged in
         const normalizedPhotos = await idbGetAllPhotos(id);
-        dispatch({
-          type: "load",
-          data: normalizeStoredData(fileData, normalizedPhotos),
-        });
+        createProject(stripPhotos(normalizedFile), id);
+        activateProject(id, normalizeStoredData(fileData, normalizedPhotos));
+        setSidebarOpen(false);
+        setImportOpen(false);
 
         refreshIndex();
         setSaveStatus("File loaded");
         setTimeout(() => setSaveStatus(""), 1500);
       } catch (error) {
-        setSaveStatus(
-          error instanceof Error ? error.message : "Load failed",
-        );
-        setTimeout(() => setSaveStatus(""), 3000);
+        setSaveError(error instanceof Error ? error.message : "Load failed. Your current project is unchanged.");
       }
     },
-    [data, persistActiveProject],
+    [persistActiveProject, activateProject],
   );
 
   /**
@@ -1042,14 +1050,17 @@ export default function PunchListApp() {
    * the print itself.
    */
   const handlePreviewAndPrint = useCallback(async () => {
+    const savedInBrowser = flushSave();
+    const overflow = document.querySelector(".page-fit-warning");
+    if (overflow) { overflow.scrollIntoView({ block: "center" }); return; }
     setImportOpen(false);
     setHelpOpen(false);
     announceBackup("Backing up…");
 
     try {
-      const filename = await backupAndSweep(data, { skipExample: true });
-      setSaveError("");
-      announceBackup(filename ? `Backed up ${filename}` : "", 5000);
+      const filename = await writeBackup(data, { skipExample: true });
+      if (savedInBrowser) setSaveError("");
+      announceBackup(filename || "", 8000);
     } catch {
       announceBackup("");
       setSaveError(
@@ -1060,7 +1071,7 @@ export default function PunchListApp() {
     requestAnimationFrame(() => {
       requestAnimationFrame(() => window.print());
     });
-  }, [announceBackup, backupAndSweep, data]);
+  }, [announceBackup, writeBackup, data, flushSave]);
 
   const handleClearAll = () => {
     if (!clearConfirm) {
@@ -1071,8 +1082,7 @@ export default function PunchListApp() {
 
     clearTimeout(clearTimer.current);
     setClearConfirm(false);
-    captureUndo("Punch list cleared", data);
-    dispatch({ type: "clearAll" });
+    undoable("Punch list cleared", { type: "clearAll" });
   };
 
   const handleAddRoom = useCallback(() => {
@@ -1091,7 +1101,14 @@ export default function PunchListApp() {
         roomInput?.select();
       });
     });
-  }, []);
+  }, [dispatch]);
+
+  const addAndFocus = (action) => {
+    const existing = new Set(allItems(dataRef.current).map((item) => item.id));
+    dispatch(action);
+    const added = allItems(dataRef.current).find((item) => !existing.has(item.id));
+    pendingFocusItem.current = added?.id;
+  };
 
   const layout = normalizeLayout(data.layout);
   const layoutMetrics = getLayoutMetrics(layout);
@@ -1179,7 +1196,7 @@ export default function PunchListApp() {
             </span>
           ) : (
             <input
-              className="gn-title-input"
+              className="gn-title-input" aria-label="General notes heading"
               value={data.generalNotesTitle ?? "General"}
               onChange={(event) =>
                 dispatch({
@@ -1205,7 +1222,7 @@ export default function PunchListApp() {
         style={{ gridColumn: `span ${section.span}` }}
       >
         <input
-          className="room-name-input"
+          className="room-name-input" aria-label="Room name"
           value={section.cont ? `${section.title}  (cont'd)` : section.title}
           readOnly={section.cont}
           onChange={(event) =>
@@ -1234,11 +1251,10 @@ export default function PunchListApp() {
                 (entry) => entry.id === section.sectionId,
               );
               const itemCount = room?.items?.length ?? 0;
-              captureUndo(
+              undoable(
                 `${room?.name || "Room"} removed${itemCount ? ` (${itemCount} item${itemCount === 1 ? "" : "s"})` : ""}`,
-                data,
+                { type: "removeRoom", roomId: section.sectionId },
               );
-              dispatch({ type: "removeRoom", roomId: section.sectionId });
             }}
           >
             Remove
@@ -1250,7 +1266,7 @@ export default function PunchListApp() {
 
   const renderItemCell = (section, item) => (
     <ItemCard
-      key={item.id}
+      key={`${activeId}:${item.id}`}
       projectId={activeIdRef.current}
       item={item}
       issueCode={getSectionIssueCode(section, item)}
@@ -1268,22 +1284,12 @@ export default function PunchListApp() {
           value,
         })
       }
-      onPhoto={(url, position) =>
-        dispatch({
-          type: "setPhoto",
-          id: item.id,
-          dataUrl: url,
-          position,
-        })
-      }
+      onPhoto={(url, position) => handlePhotoChange(item.id, url, position)}
+      onPhotoError={setPhotoError}
       onRemove={() => {
         // The item's photo stays in IndexedDB so undo can bring both back.
-        // It is collected later, once a backup file holds a copy of it.
-        captureUndo(
-          `${getSectionIssueCode(section, item)} removed`,
-          data,
-        );
-        dispatch(
+        // Backups retain recovery photos; they never invalidate a live Undo.
+        undoable(`${getSectionIssueCode(section, item)} removed`,
           section.sectionId === GENERAL_NOTES_SECTION_ID
             ? { type: "removeGeneralNote", id: item.id }
             : {
@@ -1311,6 +1317,7 @@ export default function PunchListApp() {
           })
         }
         placeholder="Click here to enter description"
+        ariaLabel={`Summary description for item ${entry.issueCode}`}
       />
     </div>
   );
@@ -1345,7 +1352,7 @@ export default function PunchListApp() {
           key={key}
           className="row-action-btn"
           style={{ gridColumn: `span ${section.span}` }}
-          onClick={() => dispatch({ type: "addGeneralNote" })}
+          onClick={() => addAndFocus({ type: "addGeneralNote" })}
         >
           + Add note to {data.generalNotesTitle || "General"}
         </button>
@@ -1358,7 +1365,7 @@ export default function PunchListApp() {
         className="row-action-btn"
         style={{ gridColumn: `span ${section.span}` }}
         onClick={() =>
-          dispatch({ type: "addRoomItem", roomId: section.sectionId })
+          addAndFocus({ type: "addRoomItem", roomId: section.sectionId })
         }
       >
         + Add item to {section.title || "this room"}
@@ -1449,7 +1456,7 @@ export default function PunchListApp() {
       <div className="doc-header">
         <div className="doc-header-left">
           <input
-            className="doc-header-project"
+            className="doc-header-project" aria-label="Project address"
             value={data.project}
             placeholder="Project address"
             onChange={(event) =>
@@ -1461,7 +1468,7 @@ export default function PunchListApp() {
             }
           />
           <input
-            className="doc-header-projnum"
+            className="doc-header-projnum" aria-label="Project number"
             value={data.projectNum}
             placeholder="Project number"
             onChange={(event) =>
@@ -1475,7 +1482,7 @@ export default function PunchListApp() {
         </div>
         <div className="doc-header-center">
           <input
-            className="doc-header-title"
+            className="doc-header-title" aria-label="Document title"
             value={data.title}
             placeholder="Punch List"
             onChange={(event) =>
@@ -1487,7 +1494,7 @@ export default function PunchListApp() {
             }
           />
           <input
-            className="doc-header-date"
+            className="doc-header-date" aria-label="Document date"
             value={data.date}
             placeholder="Date"
             onChange={(event) =>
@@ -1501,7 +1508,7 @@ export default function PunchListApp() {
         </div>
         <div className="doc-header-right">
           <input
-            className="doc-header-firm"
+            className="doc-header-firm" aria-label="Prepared by"
             value={data.firm ?? ""}
             size={Math.max(24, Math.min(34, (data.firm ?? "").length + 2))}
             placeholder="Prepared by"
@@ -1530,7 +1537,7 @@ export default function PunchListApp() {
           dispatch({ type: "setField", field: "headerNote", value: html })
         }
         placeholder="Header note..."
-        className="header-note-input"
+        className="header-note-input" ariaLabel="Document formatting legend" toolbar={false}
       />
     </div>
   );
@@ -1540,7 +1547,7 @@ export default function PunchListApp() {
       <div className="section-label-row">
         <div className="section-label">Site Conditions</div>
         <input
-          className="site-input site-date-input"
+          className="site-input site-date-input" aria-label="Walkthrough date and time"
           value={data.punchlistDate ?? ""}
           onChange={(event) =>
             dispatch({
@@ -1556,7 +1563,7 @@ export default function PunchListApp() {
         {data.siteConditions.map((condition, index) => (
           <li key={index} className="site-item">
             <span className="site-bullet">-</span>
-            <input
+            <AutoTextArea
               className="site-input"
               value={condition}
               onChange={(event) =>
@@ -1566,11 +1573,12 @@ export default function PunchListApp() {
                   value: event.target.value,
                 })
               }
+              aria-label={`Site condition ${index + 1}`}
               placeholder="Add condition..."
             />
             <button
-              className="site-remove"
-              onClick={() => dispatch({ type: "removeSiteCondition", index })}
+              className="site-remove" aria-label={`Remove site condition ${index + 1}`}
+              onClick={() => undoable("Site condition removed", { type: "removeSiteCondition", index })}
             >
               x
             </button>
@@ -1775,14 +1783,18 @@ export default function PunchListApp() {
         sidebarOpen ? "app--sidebar-open" : "",
         importOpen ? "app--import-open" : "",
         data.isExample ? "app--example" : "",
-        saveError ? "app--alert" : "",
+        (saveError || photoError) ? "app--alert" : "",
+        fitWidth ? "app--fit-width" : "",
       ]
         .filter(Boolean)
         .join(" ")}
     >
       <ProjectSidebar
         isOpen={sidebarOpen}
-        onToggle={() => setSidebarOpen((value) => !value)}
+        onToggle={() => {
+          setSidebarOpen((value) => !value);
+          requestAnimationFrame(() => document.querySelector(".sidebar-toggle")?.focus());
+        }}
         projects={projects}
         activeId={activeId}
         onOpen={switchToProject}
@@ -1811,8 +1823,17 @@ export default function PunchListApp() {
         backupFolderSupported={folderChoiceSupported}
         onChooseBackupFolder={handleChooseBackupFolder}
         onReconnectBackupFolder={handleReconnectBackupFolder}
-        onUseDownloadFolder={handleUseDownloadFolder}
       />
+
+      <WorkspaceTools data={data} activeId={activeId} fitWidth={fitWidth} onFitWidth={setFitWidth}
+        projects={projects} onOverflow={setOverflowItems} onClosePanels={() => {
+          setImportOpen(false); setHelpOpen(false); setSidebarOpen(false);
+          document.querySelector(".btn-import-top")?.focus();
+        }} />
+      {overflowItems.length > 0 && <div className="page-fit-warning" role="alert">
+        <strong>Some text does not fit the printed page.</strong> Shorten the highlighted text before printing.
+        <button type="button" onClick={() => document.querySelector(".page-overflow")?.scrollIntoView({ block: "center" })}>Find text</button>
+      </div>}
 
       <div className="toolbar">
         <div className="toolbar-left">
@@ -1839,10 +1860,10 @@ export default function PunchListApp() {
           </div>
         </div>
         <div className="toolbar-right">
-          {(backupNotice || saveStatus) && (
-            <span className="save-status">
+          {(
+            <span className="save-status" role="status" aria-live="polite">
               <span className="save-status-dot" aria-hidden="true" />
-              {backupNotice || saveStatus}
+              {backupNotice || saveStatus || (ready ? "Saved in this browser" : "Loading…")}
             </span>
           )}
           <button
@@ -1876,6 +1897,7 @@ export default function PunchListApp() {
           <button
             className="btn btn-print"
             onClick={handlePreviewAndPrint}
+            disabled={!ready || overflowItems.length > 0 || conflict}
           >
             <DocumentIcon />
             Preview / Print PDF
@@ -1883,7 +1905,7 @@ export default function PunchListApp() {
         </div>
       </div>
 
-      {saveError && (
+      {(saveError || photoError) && (
         <div className="save-error" role="alert">
           <span className="save-error-icon" aria-hidden="true">
             <svg
@@ -1897,7 +1919,9 @@ export default function PunchListApp() {
               <path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z" />
             </svg>
           </span>
-          <span className="save-error-message">{saveError}</span>
+          <span className="save-error-message">{saveError || photoError}</span>
+          {conflict && <button type="button" className="btn btn-secondary"
+            onClick={() => switchToProject(activeIdRef.current)}>Reopen saved copy</button>}
           <button
             className="btn btn-secondary save-error-action"
             onClick={handleSaveToFile}
@@ -1907,7 +1931,7 @@ export default function PunchListApp() {
           </button>
           <button
             className="save-error-dismiss"
-            onClick={() => setSaveError("")}
+            onClick={() => { setSaveError(""); setPhotoError(""); }}
             type="button"
             aria-label="Dismiss storage warning"
           >
@@ -2043,7 +2067,30 @@ export default function PunchListApp() {
           </div>
 
           <div className="import-panel-body">
-            <div className="import-workspace-content">
+            {importStatus && <div className="import-status import-result" role="status">{importStatus}</div>}
+            {importReview && (() => {
+              const result = mergeImportedNotes(data, importReview.parsed, { removeMissing });
+              const oldIds = new Set(allItems(result.data).map((item) => item.id));
+              const removals = allItems(data).filter((item) => !oldIds.has(item.id));
+              return <section className="import-review" aria-label="Review import changes">
+                <strong>Review changes before importing</strong>
+                <p>{result.counts.updatedCount} matched · {result.counts.newCount} added · {result.counts.removedCount} removed</p>
+                <p>Matched items keep their numbers and photos. Unmatched text is added as new items.</p>
+                <label><input type="checkbox" checked={removeMissing} onChange={(event) => setRemoveMissing(event.target.checked)} /> Remove omitted items in the imported rooms</label>
+                {removals.length > 0 && <ul>{removals.map((item) => <li key={item.id}>{item.description.replace(/<[^>]+>/g, "")}</li>)}</ul>}
+                {result.counts.replacedSiteConditions && <p>Site conditions will be replaced by the imported conditions.</p>}
+                <div className="import-review-actions">
+                  <button type="button" className="btn btn-print" onClick={() => {
+                    if (dataRef.current !== importReview.baseline) {
+                      setImportReview(null); setImportStatus("The document changed. Review the import again before applying it."); return;
+                    }
+                    applyImport(importReview.parsed, removeMissing);
+                  }}>Apply import</button>
+                  <button type="button" className="btn btn-secondary" onClick={() => setImportReview(null)}>Back to notes</button>
+                </div>
+              </section>;
+            })()}
+            <div className="import-workspace-content" hidden={Boolean(importReview)}>
               <p className="import-section-heading">Paste your notes</p>
               <p className="import-helper import-helper--muted">
                 Room names are top-level bullets; punch items are indented
@@ -2056,6 +2103,7 @@ export default function PunchListApp() {
                 value={importText}
                 onChange={(value) => {
                   setImportText(value);
+                  setImportReview(null);
                   setImportStatus("");
                 }}
                 onStructuredPaste={handleStructuredImportPaste}
@@ -2112,11 +2160,6 @@ export default function PunchListApp() {
                   </button>
                 </div>
               </div>
-              {importStatus && (
-                <div className="import-status" role="status" aria-live="polite">
-                  {importStatus}
-                </div>
-              )}
               <div className="formatting-primer">
                 <div className="formatting-primer-title">Formatting primer</div>
                 <ul>
@@ -2133,9 +2176,11 @@ export default function PunchListApp() {
               </div>
             </div>
 
-            <div className="import-workspace-footer">
+            <div className="import-workspace-footer" hidden={Boolean(importReview)}>
               <div className="import-actions">
-              <label className="import-file-btn">
+              <label className="import-file-btn" role="button" tabIndex={0} onKeyDown={(event) => {
+                if (event.key === "Enter" || event.key === " ") { event.preventDefault(); event.currentTarget.querySelector("input").click(); }
+              }}>
                 <svg
                   className="import-file-icon"
                   viewBox="0 0 24 24"
@@ -2162,7 +2207,7 @@ export default function PunchListApp() {
                 disabled={!importText.trim()}
               >
                 <ImportIcon />
-                Import & build punch list
+                {allItems(data).length && !data.isExample ? "Review import" : "Import & build punch list"}
               </button>
               </div>
             </div>
@@ -2194,7 +2239,7 @@ export default function PunchListApp() {
         </section>
       )}
 
-      <div className="pages">
+      <div className="pages" inert={!ready || conflict} aria-busy={!ready}>
         {pages.map((page, pageIdx) =>
           page.kind === "summary"
             ? renderSummaryPage(page.segments, pageIdx, pages.length)

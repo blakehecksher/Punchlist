@@ -10,6 +10,7 @@
 import { idbGetAllPhotos, idbSetPhoto } from "./idb.js";
 import { SCHEMA_VERSION } from "./projectStore.js";
 import { writeToBackupFolder } from "./backupLocation.js";
+import { stripPhotos } from "./projectData.js";
 
 const FILE_VERSION = 3;
 
@@ -70,7 +71,9 @@ function downloadFile(filename, json) {
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
-  URL.revokeObjectURL(url);
+  // Give the browser time to consume the URL. Initiation is not proof that
+  // the user has accepted or completed the download.
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
 
 /**
@@ -91,8 +94,12 @@ function downloadFile(filename, json) {
  * @returns {Promise<{ filename: string, photos: import("./types.js").PhotoMap, toFolder: boolean }>}
  */
 export async function saveProjectToFile(projectId, data, when = new Date()) {
-  const photos = await idbGetAllPhotos(projectId);
-  const json = JSON.stringify(buildBackupPayload(data, photos));
+  const photos = { ...await idbGetAllPhotos(projectId) };
+  for (const item of [...data.generalNotes, ...data.rooms.flatMap(/** @param {any} room */ (room) => room.items)]) {
+    // Preserve the visible crop/photo even if a persistence attempt failed.
+    photos[item.id] = { dataUrl: item.photo || null, position: item.photoPosition || null };
+  }
+  const json = JSON.stringify(buildBackupPayload(stripPhotos(data), photos));
   const filename = makeBackupFilename(data, when);
 
   const writtenToFolder = await writeToBackupFolder(filename, json);
@@ -121,8 +128,35 @@ export async function loadProjectFromFile(file) {
     throw new Error("That file is not valid JSON.");
   }
 
-  if (!payload._punchlistFile || !payload.data) {
+  if (!payload || !payload._punchlistFile || !payload.data || typeof payload.data !== "object" || Array.isArray(payload.data)) {
     throw new Error("That file is not a punchlist project export.");
+  }
+
+  if (Number(payload._version || 1) > FILE_VERSION || Number(payload.data.schemaVersion || 0) > SCHEMA_VERSION) {
+    throw new Error("This backup was created by a newer Punch List version. Open it with that version; your current project is unchanged.");
+  }
+  const documentData = payload.data;
+  for (const field of ["project", "projectNum", "title", "date", "firm", "headerNote", "punchlistDate", "generalNotesTitle"]) {
+    if (documentData[field] != null && typeof documentData[field] !== "string") throw new Error(`The backup has an invalid ${field} field.`);
+  }
+  for (const field of ["rooms", "generalNotes", "siteConditions", "endOfPunchListEntries"]) {
+    if (documentData[field] != null && !Array.isArray(documentData[field])) throw new Error(`The backup has an invalid ${field} list.`);
+  }
+  const ids = new Set();
+  for (const room of documentData.rooms || []) {
+    if (!room || typeof room.name !== "string" || typeof room.id !== "string" || !Array.isArray(room.items)) throw new Error("The backup has an invalid room.");
+  }
+  for (const item of [...documentData.generalNotes || [], ...(documentData.rooms || []).flatMap(/** @param {any} room */ (room) => room.items)]) {
+    if (!item || typeof item.id !== "string" || !item.id || typeof item.description !== "string" || ids.has(item.id)) throw new Error("The backup has an invalid or duplicate item. The original file is unchanged.");
+    ids.add(item.id);
+  }
+  for (const field of ["siteConditions", "endOfPunchListEntries"]) {
+    if ((documentData[field] || []).some(/** @param {unknown} entry */ (entry) => typeof entry !== "string")) throw new Error(`The backup has invalid ${field} text.`);
+  }
+  if (payload.photos != null && (typeof payload.photos !== "object" || Array.isArray(payload.photos))) throw new Error("The backup photo list is invalid.");
+  for (const entry of Object.values(payload.photos || {})) {
+    const url = typeof entry === "string" ? entry : entry?.dataUrl;
+    if (url != null && (typeof url !== "string" || !/^data:image\/(?:jpeg|png|webp|gif|bmp);base64,/i.test(url))) throw new Error("The backup contains an unsupported photo. Its stored copy is unchanged.");
   }
 
   return {

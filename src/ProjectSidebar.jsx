@@ -65,7 +65,6 @@ export default function ProjectSidebar({
   backupFolderSupported,
   onChooseBackupFolder,
   onReconnectBackupFolder,
-  onUseDownloadFolder,
 }) {
   const [deleteConfirm, setDeleteConfirm] = useState(null);
   const [documentSort, setDocumentSort] = useState("date");
@@ -90,8 +89,8 @@ export default function ProjectSidebar({
       });
     }
 
-    const aTime = Date.parse(a.lastSaved || "");
-    const bTime = Date.parse(b.lastSaved || "");
+    const aTime = Date.parse(a.updatedAt || a.lastSaved || "");
+    const bTime = Date.parse(b.updatedAt || b.lastSaved || "");
     if (Number.isFinite(aTime) && Number.isFinite(bTime) && aTime !== bTime) {
       return bTime - aTime;
     }
@@ -115,6 +114,7 @@ export default function ProjectSidebar({
       <aside
         className={`sidebar${isOpen ? " sidebar--open" : ""}`}
         aria-hidden={!isOpen}
+        inert={!isOpen}
         aria-label="Punch list panel"
       >
         <div className="sidebar-header">
@@ -175,7 +175,7 @@ export default function ProjectSidebar({
                     }`}
                   >
                     {isConfirming && !proj.isExample
-                      ? `${describeBackupAge(proj.lastBackupAt)} · click again to delete`
+                      ? `${proj.lastBackupAt ? describeBackupAge(proj.lastBackupAt) : proj.lastDownloadAt ? "Download requested · verify the file" : "Never backed up"} · click again to delete`
                       : proj.isExample
                         ? `Practice project · ${proj.lastSaved || "No date"}`
                         : proj.lastSaved || "No date"}
@@ -255,36 +255,43 @@ export default function ProjectSidebar({
                 </span>
                 {copyStatus || "Copy punch list text"}
               </button>
-              {backupFolderSupported && (
-                <div className="sidebar-backup-folder">
-                  <div className="sidebar-backup-folder-label">
-                    <span
-                      className="sidebar-action-icon"
-                      aria-hidden="true"
+              <div className={`sidebar-backup-group${backupFolderSupported ? " sidebar-backup-group--with-folder" : ""}`}>
+                <button className="sidebar-action-btn" onClick={onSaveToFile} type="button">
+                  <span className="sidebar-action-icon sidebar-action-icon--download" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="none">
+                      <path d="M12 4v11m0 0 4-4m-4 4-4-4M5 20h14" />
+                    </svg>
+                  </span>
+                  Save backup file
+                </button>
+                {backupFolderSupported && (
+                  <div className="sidebar-backup-folder">
+                    <span className="sidebar-backup-folder-title">
+                      Backup folder
+                    </span>
+                    <button
+                      className="sidebar-backup-folder-picker"
+                      onClick={onChooseBackupFolder}
+                      type="button"
+                      title="Change backup folder"
+                      aria-label={`Change backup folder, currently ${backupFolderName || "Downloads (default)"}`}
                     >
                       <FolderIcon />
-                    </span>
-                    <span className="sidebar-backup-folder-text">
-                      <span className="sidebar-backup-folder-title">
-                        Backup folder
-                      </span>
                       <span className="sidebar-backup-folder-value">
                         {backupFolderName || "Downloads (default)"}
                       </span>
-                    </span>
-                  </div>
+                    </button>
 
-                  {/* A folder whose permission has lapsed still has a name.
-                      Saying so beats showing the name and quietly writing
-                      somewhere else. */}
-                  {backupFolderPending && (
-                    <p className="sidebar-backup-folder-warning">
-                      {backupFolderPending} needs permission again — backups are
-                      going to Downloads until you reconnect.
-                    </p>
-                  )}
+                    {/* A folder whose permission has lapsed still has a name.
+                        Saying so beats showing the name and quietly writing
+                        somewhere else. */}
+                    {backupFolderPending && (
+                      <p className="sidebar-backup-folder-warning">
+                        {backupFolderPending} needs permission. Using Downloads
+                        until you reconnect.
+                      </p>
+                    )}
 
-                  <div className="sidebar-backup-folder-actions">
                     {backupFolderPending && (
                       <button
                         className="sidebar-backup-folder-btn sidebar-backup-folder-btn--primary"
@@ -294,44 +301,22 @@ export default function ProjectSidebar({
                         Reconnect
                       </button>
                     )}
-                    <button
-                      className="sidebar-backup-folder-btn"
-                      onClick={onChooseBackupFolder}
-                      type="button"
-                      title="Pick a normal folder — browsers block folders that hold system files"
-                    >
-                      {backupFolderName || backupFolderPending
-                        ? "Change"
-                        : "Choose"}
-                    </button>
-                    {(backupFolderName || backupFolderPending) && (
-                      <button
-                        className="sidebar-backup-folder-btn"
-                        onClick={onUseDownloadFolder}
-                        type="button"
-                      >
-                        Use Downloads
-                      </button>
+
+                    {!backupFolderName && !backupFolderPending && (
+                      <p className="sidebar-backup-folder-hint">
+                        Click to choose a backup subfolder.
+                      </p>
                     )}
                   </div>
-
-                  {!backupFolderName && !backupFolderPending && (
-                    <p className="sidebar-backup-folder-hint">
-                      Pick a normal folder such as Documents. Browsers block
-                      folders that hold system files.
-                    </p>
-                  )}
-                </div>
-              )}
-              <button className="sidebar-action-btn" onClick={onSaveToFile} type="button">
-                <span className="sidebar-action-icon sidebar-action-icon--download" aria-hidden="true">
-                  <svg viewBox="0 0 24 24" fill="none">
-                    <path d="M12 4v11m0 0 4-4m-4 4-4-4M5 20h14" />
-                  </svg>
-                </span>
-                Save backup file
-              </button>
-              <label className="sidebar-action-btn sidebar-file-label">
+                )}
+              </div>
+              <label className="sidebar-action-btn sidebar-file-label" role="button" tabIndex={0}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    event.currentTarget.querySelector("input").click();
+                  }
+                }}>
                 <span className="sidebar-action-icon sidebar-action-icon--upload" aria-hidden="true">
                   <svg viewBox="0 0 24 24" fill="none">
                     <path d="M12 20V9m0 0 4 4m-4-4-4 4M5 4h14" />

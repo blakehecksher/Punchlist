@@ -1,5 +1,4 @@
 import { useState, useRef, useCallback, useEffect } from "react";
-import { idbSetPhoto, idbDeletePhoto } from "./idb.js";
 
 const MAX_DIM = 1200;
 const QUALITY = 0.7;
@@ -74,11 +73,15 @@ function rotateImage(dataUrl) {
  */
 const DEFAULT_POS = { scale: 1, x: 50, y: 50 };
 
-export default function PhotoCell({ projectId, itemId, issueCode, photo, position, onPhoto, onRemove, onPositionChange, persistToProject = true }) {
+export default function PhotoCell({ issueCode, photo, position, onPhoto, onRemove, onPositionChange, onError }) {
   const [dragOver, setDragOver] = useState(false);
   const [pos, setPos] = useState(position ?? DEFAULT_POS);
   const [photoKey, setPhotoKey] = useState(photo);
   const [isRotating, setIsRotating] = useState(false);
+  const [isReading, setIsReading] = useState(false);
+  const [error, setError] = useState("");
+  const mounted = useRef(true);
+  const posRef = useRef(pos);
   const [imageRatio, setImageRatio] = useState(null);
   const fileRef = useRef();
   const cellRef = useRef();
@@ -90,6 +93,15 @@ export default function PhotoCell({ projectId, itemId, issueCode, photo, positio
     setPhotoKey(photo);
     setPos(position ?? DEFAULT_POS);
   }
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+
+  useEffect(() => {
+    if (position) { setPos(position); posRef.current = position; }
+  }, [position]);
 
   useEffect(() => {
     if (!photo) {
@@ -106,28 +118,35 @@ export default function PhotoCell({ projectId, itemId, issueCode, photo, positio
     return () => { img.onload = null; };
   }, [photo]);
 
-  // Persist position changes (debounced)
-  const persistTimer = useRef(null);
+  // Commit crop changes during the input event. Pending timers used to write
+  // to a card or project after it had been unmounted.
   const persistPosition = useCallback((newPos) => {
-    clearTimeout(persistTimer.current);
-    persistTimer.current = setTimeout(() => {
-      if (onPositionChange) onPositionChange(newPos);
-    }, 300);
+    posRef.current = newPos;
+    setPos(newPos);
+    onPositionChange?.(newPos);
   }, [onPositionChange]);
 
   const handleFile = useCallback(async (file) => {
-    if (!file || !file.type.startsWith("image/")) return;
-    let dataUrl;
+    if (!file || isReading) return;
+    setIsReading(true);
+    setError("");
     try {
-      dataUrl = await compressImage(file);
+      if (!file.type.startsWith("image/")) throw new Error("Choose a supported image, such as JPEG or PNG.");
+      const dataUrl = await compressImage(file);
+      if (!mounted.current) return;
+      const saved = await onPhoto(dataUrl, DEFAULT_POS);
+      if (saved === false) throw new Error("The photo could not be saved. The previous image has been kept.");
+      if (mounted.current) { posRef.current = DEFAULT_POS; setPos(DEFAULT_POS); }
     } catch {
-      return;
+      if (mounted.current) {
+        const message = "That photo could not be read or saved. Try a JPEG or PNG, and check available browser storage.";
+        setError(message);
+        onError?.(message);
+      }
+    } finally {
+      if (mounted.current) setIsReading(false);
     }
-    onPhoto(dataUrl, DEFAULT_POS);
-    if (persistToProject) {
-      idbSetPhoto(projectId, itemId, { dataUrl, position: DEFAULT_POS }).catch(() => {});
-    }
-  }, [projectId, itemId, onPhoto, persistToProject]);
+  }, [onPhoto, onError, isReading]);
 
   const handleDrop = useCallback((e) => {
     e.preventDefault();
@@ -140,9 +159,10 @@ export default function PhotoCell({ projectId, itemId, issueCode, photo, positio
   // Drag uses window-level listeners so it continues outside the cell.
   // We store the cleanup ref so mouseup can remove both listeners.
   const cleanupDrag = useRef(null);
+  useEffect(() => () => cleanupDrag.current?.(), []);
 
-  const handleMouseDown = useCallback((e) => {
-    if (!photo) return;
+  const handlePointerDown = useCallback((e) => {
+    if (!photo || e.button !== 0 || e.target.closest("button")) return;
     e.preventDefault();
     dragging.current = true;
     lastClient.current = { x: e.clientX, y: e.clientY };
@@ -154,7 +174,7 @@ export default function PhotoCell({ projectId, itemId, issueCode, photo, positio
       const dy = ev.clientY - lastClient.current.y;
       lastClient.current = { x: ev.clientX, y: ev.clientY };
 
-      setPos(prev => {
+      const prev = posRef.current;
         const sensitivity = 100 / prev.scale;
         const pctX = -(dx / rect.width) * sensitivity;
         const pctY = -(dy / rect.height) * sensitivity;
@@ -163,31 +183,36 @@ export default function PhotoCell({ projectId, itemId, issueCode, photo, positio
           x: Math.max(0, Math.min(100, prev.x + pctX)),
           y: Math.max(0, Math.min(100, prev.y + pctY)),
         };
-        persistPosition(next);
-        return next;
-      });
+      posRef.current = next;
+      setPos(next);
     };
 
     const onUp = () => {
+      persistPosition(posRef.current);
+      cleanup();
+    };
+
+    const cleanup = () => {
       dragging.current = false;
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", cleanup);
       cleanupDrag.current = null;
     };
 
     // Remove any stale listeners before adding new ones
     if (cleanupDrag.current) cleanupDrag.current();
-    cleanupDrag.current = onUp;
+    cleanupDrag.current = cleanup;
 
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", cleanup);
   }, [photo, persistPosition]);
 
-  const handleRemove = useCallback((e) => {
+  const handleRemove = useCallback(async (e) => {
     e.stopPropagation();
-    onRemove();
-    if (persistToProject) idbDeletePhoto(projectId, itemId).catch(() => {});
-  }, [projectId, itemId, onRemove, persistToProject]);
+    await onRemove();
+  }, [onRemove]);
 
   const handleRotate = useCallback(async (e) => {
     e.stopPropagation();
@@ -195,33 +220,22 @@ export default function PhotoCell({ projectId, itemId, issueCode, photo, positio
     setIsRotating(true);
     try {
       const rotatedDataUrl = await rotateImage(photo);
-      onPhoto(rotatedDataUrl, pos);
-      if (persistToProject) {
-        await idbSetPhoto(projectId, itemId, { dataUrl: rotatedDataUrl, position: pos });
-      }
+      if (mounted.current) await onPhoto(rotatedDataUrl, posRef.current);
     } catch {
-      // Keep the current image if the browser cannot rotate it.
+      onError?.("This photo could not be rotated. The previous photo has been kept.");
     } finally {
-      setIsRotating(false);
+      if (mounted.current) setIsRotating(false);
     }
-  }, [photo, isRotating, onPhoto, pos, projectId, itemId, persistToProject]);
+  }, [photo, isRotating, onPhoto, onError]);
 
   const handleZoomIn = useCallback((e) => {
     e.stopPropagation();
-    setPos(prev => {
-      const next = { ...prev, scale: Math.min(4, prev.scale + 0.25) };
-      persistPosition(next);
-      return next;
-    });
+    persistPosition({ ...posRef.current, scale: Math.min(4, posRef.current.scale + 0.25) });
   }, [persistPosition]);
 
   const handleZoomOut = useCallback((e) => {
     e.stopPropagation();
-    setPos(prev => {
-      const next = { ...prev, scale: Math.max(1, prev.scale - 0.25) };
-      persistPosition(next);
-      return next;
-    });
+    persistPosition({ ...posRef.current, scale: Math.max(1, posRef.current.scale - 0.25) });
   }, [persistPosition]);
 
   // Background-based rendering: at scale=1 it's equivalent to
@@ -246,30 +260,43 @@ export default function PhotoCell({ projectId, itemId, issueCode, photo, positio
       ref={cellRef}
       className={`photo-cell${photo ? " has-photo" : ""}${dragOver ? " drag-over" : ""}`}
       style={bgStyle}
-      role={photo ? "img" : "button"}
-      tabIndex={photo ? undefined : 0}
-      aria-label={photo ? `Photo for item ${issueCode}` : `Add photo to item ${issueCode}`}
+      role={photo ? "group" : "button"}
+      tabIndex={0}
+      aria-label={photo ? `Edit photo for item ${issueCode}. Arrow keys move the crop.` : `Add photo to item ${issueCode}`}
+      aria-busy={isReading || isRotating}
       onDragOver={e => { e.preventDefault(); setDragOver(true); }}
       onDragLeave={() => setDragOver(false)}
       onDrop={handleDrop}
       onClick={() => !photo && fileRef.current.click()}
       onKeyDown={e => {
+        if (e.target !== e.currentTarget) return;
+        const arrows = { ArrowLeft: [5, 0], ArrowRight: [-5, 0], ArrowUp: [0, 5], ArrowDown: [0, -5] };
+        if (photo && arrows[e.key]) {
+          e.preventDefault();
+          const [dx, dy] = arrows[e.key];
+          persistPosition({ ...posRef.current, x: Math.max(0, Math.min(100, posRef.current.x + dx)), y: Math.max(0, Math.min(100, posRef.current.y + dy)) });
+        }
         if (!photo && (e.key === "Enter" || e.key === " ")) {
           e.preventDefault();
           fileRef.current.click();
         }
       }}
-      onMouseDown={handleMouseDown}
+      onPointerDown={handlePointerDown}
     >
       <input ref={fileRef} type="file" accept="image/*" style={{ display: "none" }}
         onChange={e => { if (e.target.files[0]) handleFile(e.target.files[0]); e.target.value = ""; }} />
       {photo ? (
+        <>
+        <span className="sr-only" role="img" aria-label={`Photo for item ${issueCode}`} />
         <div className="photo-controls">
           <button type="button" className="photo-btn" onClick={handleZoomIn} aria-label="Zoom in" title="Zoom in">+</button>
           <button type="button" className="photo-btn" onClick={handleZoomOut} aria-label="Zoom out" title="Zoom out">−</button>
           <button type="button" className="photo-btn" onClick={handleRotate} disabled={isRotating} aria-label="Rotate photo clockwise" title="Rotate photo clockwise">↻</button>
+          <button type="button" className="photo-btn photo-btn--text" onClick={(event) => { event.stopPropagation(); persistPosition(DEFAULT_POS); }} title="Reset photo crop">Reset</button>
+          <button type="button" className="photo-btn photo-btn--text" onClick={(event) => { event.stopPropagation(); fileRef.current.click(); }} disabled={isReading}>Replace</button>
           <button type="button" className="photo-btn" onClick={handleRemove} aria-label={`Remove photo from item ${issueCode}`} title="Remove photo">✕</button>
         </div>
+        </>
       ) : (
         <>
           <div className="photo-empty-label">
@@ -284,6 +311,8 @@ export default function PhotoCell({ projectId, itemId, issueCode, photo, positio
           </div>
         </>
       )}
+      {isReading && <span className="photo-feedback" role="status">Reading photo…</span>}
+      {error && <span className="photo-feedback photo-feedback--error" role="alert">{error}</span>}
     </div>
   );
 }
